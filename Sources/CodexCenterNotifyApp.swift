@@ -64,24 +64,29 @@ private struct UsageWindow {
     }
 }
 
-private func usageWindows(threadID: String?) -> (UsageWindow?, UsageWindow?) {
+private func sessionRecords(threadID: String?) -> [[String: Any]] {
     guard let threadID, !threadID.isEmpty,
-          threadID.range(of: "^[a-fA-F0-9-]+$", options: .regularExpression) != nil else { return (nil, nil) }
+          threadID.range(of: "^[a-fA-F0-9-]+$", options: .regularExpression) != nil else { return [] }
     let home = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex"
     let sessions = URL(fileURLWithPath: home).appendingPathComponent("sessions")
     guard let files = FileManager.default.enumerator(at: sessions, includingPropertiesForKeys: nil),
           let file = files.compactMap({ $0 as? URL }).first(where: {
               $0.lastPathComponent.hasSuffix("\(threadID).jsonl")
-          }), let handle = try? FileHandle(forReadingFrom: file) else { return (nil, nil) }
+          }), let handle = try? FileHandle(forReadingFrom: file) else { return [] }
     defer { try? handle.close() }
     guard let end = try? handle.seekToEnd(),
           (try? handle.seek(toOffset: end > 524_288 ? end - 524_288 : 0)) != nil,
-          let data = try? handle.readToEnd() else { return (nil, nil) }
+          let data = try? handle.readToEnd() else { return [] }
     let content = String(decoding: data, as: UTF8.self)
-    for line in content.split(separator: "\n").reversed() {
-        guard let data = String(line).data(using: .utf8),
-              let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let payload = record["payload"] as? [String: Any], payload["type"] as? String == "token_count",
+    return content.split(separator: "\n").reversed().compactMap { line in
+        guard let data = String(line).data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+}
+
+private func usageWindows(records: [[String: Any]]) -> (UsageWindow?, UsageWindow?) {
+    for record in records {
+        guard let payload = record["payload"] as? [String: Any], payload["type"] as? String == "token_count",
               let limits = payload["rate_limits"] as? [String: Any],
               (limits["limit_id"] as? String ?? "codex") == "codex" else { continue }
         func window(_ key: String, minutes: Int) -> UsageWindow? {
@@ -96,6 +101,54 @@ private func usageWindows(threadID: String?) -> (UsageWindow?, UsageWindow?) {
         return (window("primary", minutes: 300), window("secondary", minutes: 10080))
     }
     return (nil, nil)
+}
+
+private func sessionModel(records: [[String: Any]]) -> String? {
+    for record in records where record["type"] as? String == "turn_context" {
+        guard let payload = record["payload"] as? [String: Any],
+              let model = payload["model"] as? String, !model.isEmpty else { continue }
+        return model
+    }
+    return nil
+}
+
+private func modelSymbol(_ model: String) -> String? {
+    let parts = model.lowercased().split(separator: "-")
+    if parts.contains("luna") { return "bicycle" }
+    if parts.contains("terra") { return "motorcycle" }
+    if parts.contains("sol") { return "car" }
+    if parts.contains("astra") { return "rocket" }
+    return nil
+}
+
+private func modelIcon(_ symbol: String) -> NSImage? {
+    if symbol != "rocket" {
+        return NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    }
+    return NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in
+        NSColor(calibratedWhite: 0.8, alpha: 1).setStroke()
+        let path = NSBezierPath()
+        path.lineWidth = 1.2
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.move(to: NSPoint(x: 5, y: 5))
+        path.curve(to: NSPoint(x: 13, y: 14), controlPoint1: NSPoint(x: 5, y: 10), controlPoint2: NSPoint(x: 9, y: 14))
+        path.curve(to: NSPoint(x: 10, y: 6), controlPoint1: NSPoint(x: 14, y: 10), controlPoint2: NSPoint(x: 13, y: 7))
+        path.close()
+        path.move(to: NSPoint(x: 5, y: 8))
+        path.line(to: NSPoint(x: 3, y: 7))
+        path.line(to: NSPoint(x: 3, y: 4))
+        path.line(to: NSPoint(x: 5, y: 5))
+        path.move(to: NSPoint(x: 9, y: 5.5))
+        path.line(to: NSPoint(x: 9, y: 3))
+        path.line(to: NSPoint(x: 6.5, y: 2))
+        path.line(to: NSPoint(x: 6, y: 4.5))
+        path.move(to: NSPoint(x: 4, y: 3))
+        path.line(to: NSPoint(x: 2, y: 1))
+        path.stroke()
+        NSBezierPath(ovalIn: NSRect(x: 9, y: 9, width: 2, height: 2)).stroke()
+        return true
+    }
 }
 
 private func takeDisplayLock() -> Int32? {
@@ -261,13 +314,14 @@ private final class NotificationController: NSObject, NSApplicationDelegate {
         title.maximumNumberOfLines = 1
         title.lineBreakMode = .byTruncatingTail
 
-        let stack = NSStackView(views: [source, title])
+        let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = hasSummary ? 6 : 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
-        let usage = testMode ? (UsageWindow(remaining: 75), UsageWindow(remaining: 40)) : usageWindows(threadID: event?.threadID)
+        let records = testMode ? [] : sessionRecords(threadID: event?.threadID)
+        let usage = testMode ? (UsageWindow(remaining: 75), UsageWindow(remaining: 40)) : usageWindows(records: records)
         let usageStack = NSStackView()
         usageStack.orientation = .vertical
         usageStack.alignment = .leading
@@ -290,6 +344,23 @@ private final class NotificationController: NSObject, NSApplicationDelegate {
         usageStack.toolTip = "Codex 额度剩余比例"
         card.addSubview(usageStack)
         card.addSubview(closeButton, positioned: .above, relativeTo: nil)
+
+        let model = testMode ? "gpt-6-sol" : sessionModel(records: records) ?? "--"
+        let modelStack = NSStackView()
+        modelStack.orientation = .horizontal
+        modelStack.alignment = .centerY
+        modelStack.spacing = 5
+        source.stringValue = "\(notificationSourceText) · \(model)"
+        source.lineBreakMode = .byTruncatingTail
+        modelStack.addArrangedSubview(source)
+        if let symbol = modelSymbol(model), let image = modelIcon(symbol) {
+            let icon = NSImageView(image: image)
+            icon.contentTintColor = NSColor(calibratedWhite: 0.8, alpha: 1)
+            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+            modelStack.addArrangedSubview(icon)
+        }
+        stack.addArrangedSubview(modelStack)
+        stack.addArrangedSubview(title)
 
         if let project = event?.project {
             let detail = NSTextField(labelWithString: "项目 · \(project)")
@@ -331,7 +402,7 @@ private final class NotificationController: NSObject, NSApplicationDelegate {
             writeTestLine("TEST_POLICY raw=\(NSApplication.shared.activationPolicy().rawValue) bundle=\(Bundle.main.bundleIdentifier ?? "-")", to: testLogPath)
             writeTestLine("TEST_SHOWN frontmost_pid=\(initialFrontPID)", to: testLogPath)
             writeTestLine("TEST_TITLE uses_reply=\(event?.title != nil) chars=\(event?.title?.count ?? 0)", to: testLogPath)
-            writeTestLine("TEST_SOURCE rendered=\(source.stringValue == notificationSourceText)", to: testLogPath)
+            writeTestLine("TEST_SOURCE rendered=\(source.stringValue.hasPrefix(notificationSourceText + " · "))", to: testLogPath)
             writeTestLine("TEST_PROJECT rendered=\(event?.project != nil)", to: testLogPath)
             writeTestLine("TEST_SUMMARY chars=\(event?.summary?.count ?? 0) rendered=\(event?.summary != nil)", to: testLogPath)
             writeTestLine("TEST_FOCUS active=\(NSApplication.shared.isActive) panel_key=\(panel.isKeyWindow)", to: testLogPath)
