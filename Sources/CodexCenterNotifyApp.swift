@@ -13,6 +13,7 @@ private struct CompletionEvent {
     let project: String?
     let title: String?
     let summary: String?
+    let threadID: String?
 
     static func parse(_ argument: String?) -> CompletionEvent? {
         guard let argument, let data = argument.data(using: .utf8),
@@ -28,14 +29,15 @@ private struct CompletionEvent {
         let continuation = normalized.map { String($0.dropFirst(titleContentLength)) }
         return CompletionEvent(project: project?.isEmpty == false ? project : nil,
                                title: title,
-                               summary: preview(continuation, limit: 60))
+                               summary: preview(continuation, limit: 60),
+                               threadID: object["thread-id"] as? String)
     }
 
     static func testEvent() -> CompletionEvent {
         let message = String(repeating: "摘要测试：任务已完成，结果已保存。", count: 8)
         return parse("""
         {"type":"agent-turn-complete","cwd":"/tmp/Antigravity 通知测试","last-assistant-message":"\(message)"}
-        """) ?? CompletionEvent(project: "Antigravity 通知测试", title: "测试完成", summary: nil)
+        """) ?? CompletionEvent(project: "Antigravity 通知测试", title: "测试完成", summary: nil, threadID: nil)
     }
 
     private static func normalize(_ message: String?) -> String? {
@@ -50,6 +52,50 @@ private struct CompletionEvent {
         guard message.count > limit else { return message }
         return String(message.prefix(limit - 1)) + "…"
     }
+}
+
+private struct UsageWindow {
+    let remaining: Int
+
+    var color: NSColor {
+        if remaining <= 20 { return .systemRed }
+        if remaining <= 50 { return .systemOrange }
+        return .systemGreen
+    }
+}
+
+private func usageWindows(threadID: String?) -> (UsageWindow?, UsageWindow?) {
+    guard let threadID, !threadID.isEmpty,
+          threadID.range(of: "^[a-fA-F0-9-]+$", options: .regularExpression) != nil else { return (nil, nil) }
+    let home = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex"
+    let sessions = URL(fileURLWithPath: home).appendingPathComponent("sessions")
+    guard let files = FileManager.default.enumerator(at: sessions, includingPropertiesForKeys: nil),
+          let file = files.compactMap({ $0 as? URL }).first(where: {
+              $0.lastPathComponent.hasSuffix("\(threadID).jsonl")
+          }), let handle = try? FileHandle(forReadingFrom: file) else { return (nil, nil) }
+    defer { try? handle.close() }
+    guard let end = try? handle.seekToEnd(),
+          (try? handle.seek(toOffset: end > 524_288 ? end - 524_288 : 0)) != nil,
+          let data = try? handle.readToEnd() else { return (nil, nil) }
+    let content = String(decoding: data, as: UTF8.self)
+    for line in content.split(separator: "\n").reversed() {
+        guard let data = String(line).data(using: .utf8),
+              let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = record["payload"] as? [String: Any], payload["type"] as? String == "token_count",
+              let limits = payload["rate_limits"] as? [String: Any],
+              (limits["limit_id"] as? String ?? "codex") == "codex" else { continue }
+        func window(_ key: String, minutes: Int) -> UsageWindow? {
+            guard let value = limits[key] as? [String: Any],
+                  (value["window_minutes"] as? NSNumber)?.intValue == minutes,
+                  let used = (value["used_percent"] as? NSNumber)?.doubleValue,
+                  used.isFinite, (0...100).contains(used),
+                  let reset = (value["resets_at"] as? NSNumber)?.doubleValue,
+                  reset > Date().timeIntervalSince1970 else { return nil }
+            return UsageWindow(remaining: Int((100 - used).rounded()))
+        }
+        return (window("primary", minutes: 300), window("secondary", minutes: 10080))
+    }
+    return (nil, nil)
 }
 
 private func takeDisplayLock() -> Int32? {
@@ -125,6 +171,7 @@ private final class NotificationController: NSObject, NSApplicationDelegate {
     private let testLogPath: String?
     private let duration: TimeInterval
     private let hoverInteractionsEnabled: Bool
+    private let testMode: Bool
     private var panel: NSPanel?
     private var closeButton: NSButton?
     private var closeTimer: DispatchWorkItem?
@@ -134,12 +181,13 @@ private final class NotificationController: NSObject, NSApplicationDelegate {
     private var initialFrontPID: pid_t = 0
 
     init(event: CompletionEvent?, lockDescriptor: Int32, testLogPath: String?, duration: TimeInterval,
-         hoverInteractionsEnabled: Bool) {
+         hoverInteractionsEnabled: Bool, testMode: Bool) {
         self.event = event
         self.lockDescriptor = lockDescriptor
         self.testLogPath = testLogPath
         self.duration = duration
         self.hoverInteractionsEnabled = hoverInteractionsEnabled
+        self.testMode = testMode
         super.init()
     }
 
@@ -219,6 +267,28 @@ private final class NotificationController: NSObject, NSApplicationDelegate {
         stack.spacing = hasSummary ? 6 : 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
+        let usage = testMode ? (UsageWindow(remaining: 75), UsageWindow(remaining: 40)) : usageWindows(threadID: event?.threadID)
+        let usageStack = NSStackView()
+        usageStack.orientation = .vertical
+        usageStack.alignment = .leading
+        usageStack.spacing = 2
+        usageStack.translatesAutoresizingMaskIntoConstraints = false
+        for (name, window) in [("5h", usage.0), ("Week", usage.1)] {
+            let color = window?.color ?? NSColor(calibratedWhite: 0.55, alpha: 1)
+            let nameLabel = NSTextField(labelWithString: name)
+            nameLabel.font = .systemFont(ofSize: 10, weight: .medium)
+            nameLabel.textColor = color
+            nameLabel.widthAnchor.constraint(equalToConstant: 32).isActive = true
+            let valueLabel = NSTextField(labelWithString: window.map { "\($0.remaining)%" } ?? "--")
+            valueLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+            valueLabel.textColor = color
+            let row = NSStackView(views: [nameLabel, valueLabel])
+            row.orientation = .horizontal
+            row.spacing = 4
+            usageStack.addArrangedSubview(row)
+        }
+        usageStack.toolTip = "Codex 额度剩余比例"
+        card.addSubview(usageStack)
         card.addSubview(closeButton, positioned: .above, relativeTo: nil)
 
         if let project = event?.project {
@@ -245,6 +315,8 @@ private final class NotificationController: NSObject, NSApplicationDelegate {
             stack.centerYAnchor.constraint(equalTo: card.centerYAnchor),
             stack.leadingAnchor.constraint(greaterThanOrEqualTo: card.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -24),
+            usageStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            usageStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
             closeButton.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
             closeButton.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
             closeButton.widthAnchor.constraint(equalToConstant: 28),
@@ -359,6 +431,7 @@ private let controller = NotificationController(event: event,
                                                 lockDescriptor: lockDescriptor,
                                                 testLogPath: testLogPath,
                                                 duration: visualTest ? visualTestDuration : notificationDuration,
-                                                hoverInteractionsEnabled: !testMode || visualTest)
+                                                hoverInteractionsEnabled: !testMode || visualTest,
+                                                testMode: testMode)
 app.delegate = controller
 app.run()

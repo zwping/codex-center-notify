@@ -8,6 +8,7 @@ macOS 原生 Swift/AppKit 悬浮通知：Antigravity 中的 Codex 完成任务�
 - 优先显示在 Antigravity 所在屏幕；找不到窗口时使用主屏幕。
 - 标题显示 Codex 最后回复开头（最多 24 字）；下方显示项目名和后续最多 60 字摘要。
 - 卡片顶部以小字标注来源「Antigravity · Codex」。
+- 左上角显示当前会话记录中的 Codex 5 小时和每周额度剩余百分比：高于 50% 为绿色，21%–50% 为橙色，20% 及以下为红色；数据不可用或已过重置时间时显示 `--`。
 - 播放系统提示音 Glass；悬停时暂停关闭倒计时并显示关闭按钮，鼠标移出卡片后立即关闭。
 - 通过文件锁抑制并发重复弹窗。
 - 仅当启动器进程祖先路径包含 Antigravity Plugin Helper 时显示；这是尽力过滤，需在目标扩展版本上实测。
@@ -16,6 +17,8 @@ macOS 原生 Swift/AppKit 悬浮通知：Antigravity 中的 Codex 完成任务�
 ## 工作原理
 
 核心触发事件是 Codex `notify` 回调收到的 `type = agent-turn-complete`，表示一个 Agent turn 已完成。启动器只在调用进程来自 Antigravity 扩展时继续处理；通知程序从事件的 `cwd` 和 `last-assistant-message` 读取项目名与回复内容。
+
+剩余额度来自事件的 `thread-id` 对应的本地 Codex 会话记录中的最近一次额度信息，并非实时查询；记录缺失时不会猜测数值。
 
 ```mermaid
 flowchart LR
@@ -30,9 +33,9 @@ flowchart LR
 
 <table>
   <tr>
-    <td align="center"><img src="docs/screenshots/completion-with-summary.png" alt="带结果摘要的通知卡片，显示来源、回复标题、项目名和摘要" width="300"><br>长回复显示摘要</td>
-    <td align="center"><img src="docs/screenshots/completion-compact.png" alt="简洁通知卡片，显示来源、回复标题和项目名" width="300"><br>简短回复使用紧凑卡片</td>
-    <td align="center"><img src="docs/screenshots/completion-hover-close.png" alt="悬停状态的通知卡片，右上角显示关闭按钮" width="300"><br>鼠标悬停时显示关闭按钮</td>
+    <td align="center"><img src="docs/screenshots/completion-with-summary.png" alt="带结果摘要的通知卡片，左上角显示剩余额度" width="300"><br>长回复显示摘要</td>
+    <td align="center"><img src="docs/screenshots/completion-compact.png" alt="简洁通知卡片，左上角显示剩余额度" width="300"><br>简短回复使用紧凑卡片</td>
+    <td align="center"><img src="docs/screenshots/completion-hover-close.png" alt="悬停状态的通知卡片，左上角显示额度，右上角显示关闭按钮" width="300"><br>鼠标悬停时显示关闭按钮</td>
   </tr>
 </table>
 
